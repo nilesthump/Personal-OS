@@ -1,3 +1,4 @@
+import { archivePreview } from './archive';
 import { SuggestionError } from './types';
 import type { Suggestion, SuggestionPolicyDecision, SuggestionService, SuggestionServiceOptions,
   SuggestionSnapshot, SuggestionStatus, SuggestionStore, SuggestionWriteOptions } from './types';
@@ -47,6 +48,11 @@ export function createSuggestionService(store: SuggestionStore, options: Suggest
       return validateSuggestionSnapshot({ ...changed, generation: snapshot.generation ?? id(), revision: snapshot.revision + 1, lastMutationAt: clock });
     });
   }
+  function action(item: Suggestion, status: SuggestionStatus) {
+    const confirmed = (value: SuggestionStatus) => value === 'accepted' || value === 'dismissed' || value === 'snoozed';
+    const lastAction = confirmed(status) ? status : item.lastAction ?? (confirmed(item.status) ? item.status : undefined);
+    return lastAction ? { lastAction } : {};
+  }
   function replace(snapshot: SuggestionSnapshot, record: Suggestion, clock: string): SuggestionSnapshot {
     return { ...snapshot, suggestions: snapshot.suggestions.map(item => item.id === record.id ? record : item),
       ledger: snapshot.ledger.map(entry => entry.suggestionId === record.id
@@ -76,8 +82,8 @@ export function createSuggestionService(store: SuggestionStore, options: Suggest
       const data = validateCreateSuggestion(input);
       let suggestionId = '';
       const next = write(writeOptions, false, (snapshot, clock) => {
-        requireAllowed(evaluateSuggestionPolicy(snapshot, { type: data.type, topicKey: data.topicKey, episodeKey: data.episodeKey }, clock));
         if (data.expiresAt <= clock) throw new SuggestionError('INVALID_INPUT', '新建议必须在未来过期');
+        requireAllowed(evaluateSuggestionPolicy(snapshot, { type: data.type, topicKey: data.topicKey, episodeKey: data.episodeKey }, clock));
         if (snapshot.suggestions.length >= MAX_SUGGESTIONS || snapshot.ledger.length >= MAX_SUGGESTION_LEDGER) {
           throw new SuggestionError('CAPACITY_REACHED', '主动辅助记录达到上限，未自动清除忽略记录');
         }
@@ -136,12 +142,16 @@ export function createSuggestionService(store: SuggestionStore, options: Suggest
         if (patch.status === 'snoozed' && (patch.snoozedUntil <= clock || patch.snoozedUntil >= current.expiresAt)) {
           throw new SuggestionError('INVALID_INPUT', '稍后提醒时间必须在当前时间之后、建议到期之前');
         }
-        const record = validateSuggestion({ ...current, status: patch.status, updatedAt: clock,
+        const record = validateSuggestion({ ...current, ...action(current, patch.status), status: patch.status, updatedAt: clock,
           snoozedUntil: patch.status === 'snoozed' ? patch.snoozedUntil : null });
         return replace(snapshot, record, clock);
       });
       return find(next, suggestionId);
     },
+    archive: (cutoff, writeOptions) => write(writeOptions, true, (snapshot, clock) => {
+      if (validateSuggestionTimestamp(cutoff) > clock) throw new SuggestionError('CLOCK_ROLLBACK', '清理范围晚于当前时间，请核对时钟');
+      return archivePreview(snapshot, cutoff);
+    }),
     deleteSuggestion: (suggestionId, writeOptions) => {
       validateSuggestionId(suggestionId);
       write(writeOptions, true, (snapshot, clock) => {
@@ -157,7 +167,7 @@ export function createSuggestionService(store: SuggestionStore, options: Suggest
         for (const record of snapshot.suggestions) {
           if (record.expiresAt > clock || record.status === 'expired') continue;
           count++;
-          next = replace(next, validateSuggestion({ ...record, status: 'expired', updatedAt: clock, snoozedUntil: null }), clock);
+          next = replace(next, validateSuggestion({ ...record, ...action(record, 'expired'), status: 'expired', updatedAt: clock, snoozedUntil: null }), clock);
         }
         return next;
       });

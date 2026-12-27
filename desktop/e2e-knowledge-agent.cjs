@@ -138,6 +138,14 @@ async function verify() {
     await button('AI 助理').click();
     await button('问资料').click();
     await page.getByLabel('工具调用方式').waitFor();
+    const draftInput = page.getByLabel('AI 消息', { exact: true });
+    await draftInput.fill('界面重排保留草稿');
+    await button('折叠角色栏').press('Enter');
+    assert.equal(await page.locator('.ai-character-pane').isVisible(), false);
+    assert.equal(await draftInput.inputValue(), '界面重排保留草稿');
+    await button('展开角色栏').press('Space');
+    assert.equal(await page.locator('.ai-character-pane').isVisible(), true);
+    assert.equal(await draftInput.inputValue(), '界面重排保留草稿');
     assert.equal(await page.locator('.knowledge-mode').getByRole('combobox').count(), 1);
     async function send(text) {
       await page.getByLabel('AI 消息', { exact: true }).fill(text);
@@ -153,9 +161,18 @@ async function verify() {
     const source = page.locator('.answer-sources button').filter({ hasText: '[E3]' });
     await source.click();
     await page.locator('.answer-sources blockquote').filter({ hasText: '交一份合成报告' }).waitFor();
+    await button('固定此引用').click();
+    await page.locator('.answer-sources button').filter({ hasText: '[E2]' }).click();
+    await page.locator('.answer-sources blockquote').filter({ hasText: '交付时间为周三' }).waitFor();
+    assert.equal(await page.locator('.answer-sources blockquote').count(), 2);
+    await button('取消固定').click();
+    assert.equal(await page.locator('.answer-sources blockquote').count(), 1);
     await page.getByLabel('工具调用方式').selectOption('json');
     await send('再检查一下要求');
     await page.getByText('已找到相关要求。[E1]', { exact: true }).waitFor();
+    await button('退出资料问答').click();
+    await button('问资料').click();
+    assert.equal(await page.getByLabel('工具调用方式').inputValue(), 'json');
     await button('退出资料问答').click();
     await send('你好');
     await page.getByText('普通对话已恢复', { exact: true }).waitFor();

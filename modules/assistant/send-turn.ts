@@ -23,13 +23,14 @@ import type { Course } from '../calendar';
 import type { PendingTaskAction } from '../tasks';
 import type { PlanningDialogue } from './planning/service/planning-dialogue';
 import type { TaskCapture } from './planning/service/task-capture';
-import type { PlanAction, HolidayAnnotation, ProposalOverlapPreview } from '../../lib/personal-os-model';
+import type { PlanAction, HolidayAnnotation } from '../../lib/personal-os-model';
 type Setter<T> = React.Dispatch<React.SetStateAction<T>>;
 type Ref<T> = React.RefObject<T>;
 type ChatMessageSetter = Setter<ChatMessage[]>;
 type ScheduleSnapshot = { courses: (Course & {fallbackEnd: string})[]; events: {id:string;title:string;date:string;startTime:string;endTime:string;endDate?:string;completed?:boolean;fixed?:boolean}[] };
 
 export type TurnPorts = {
+  calendarPage?: Ref<import('./planning/service/types').CalendarPage | undefined>;
   knowledgeTurn?: Omit<KnowledgeAgentOptions, 'question' | 'history' | 'signal'> & {
     session: string;
     isCurrent: () => boolean;
@@ -76,22 +77,16 @@ export type TurnPorts = {
   saveError: string;
   saveGeneration: Ref<number>;
   setPlanningCanContinue: Setter<boolean>;
-  proposalLock: Ref<boolean>;
-  draftQueue: Ref<Promise<unknown>>;
-  pendingProposalId: string | null;
-  setBatchActions: Setter<PlanAction[]>;
-  setPendingProposalId: Setter<string | null>;
-  setProposalTaskDraft: Setter<TaskDraft | null>;
-  setProposalOverlaps: Setter<ProposalOverlapPreview | null>;
-  pendingProposalBasis: Ref<AgentProposalBasis | undefined>;
+  retireProposal: () => Promise<void>;
   setProposalError: Setter<string>;
   aiNeedsKey: boolean;
   showNotice: (message: string) => void;
   getAgentContext: (now: () => string) => AgentContextReader | null;
   requestJson: (prompt: string, system: string, signal: AbortSignal) => Promise<string>;
+  readFocusMinutes?: () => Promise<number | null>;
   readDetail: () => Promise<'concise' | 'standard' | 'detailed'>;
   refreshAgenda: (revision: number | null, generation: number) => Promise<void>;
-  desktop?: Pick<NonNullable<Window['qishiDesktop']>, 'getPlanningMemoryContext' | 'rejectPlanProposal'>;
+  desktop?: Pick<NonNullable<Window['qishiDesktop']>, 'getPlanningMemoryContext'>;
 };
 
 function knowledgeHistory(messages: ChatMessage[], session: string) {
@@ -116,7 +111,7 @@ function knowledgeHistory(messages: ChatMessage[], session: string) {
 }
 
 export async function sendAssistantTurn({
-  knowledgeTurn, chatInput, chatBusy, proposalBusy, chatMessages, setChatMessages,
+  calendarPage, knowledgeTurn, chatInput, chatBusy, proposalBusy, chatMessages, setChatMessages,
   setChatInput, setChatBusy, characterReaction, providerRequest, setCanCancelProvider,
   planningDialogue, aiReady, planningContextStart, appendChatMessage, studyTasks,
   saveQueue, calendarRevision, readCaptureTasks, getAiScheduleSnapshot, annotations,
@@ -125,15 +120,16 @@ export async function sendAssistantTurn({
   setTaskCapture, setTaskCaptureError, setTaskActionError, rejectBatch, stageActions,
   performTaskAction, hydrated, saveError, saveGeneration, 
   setPlanningCanContinue,
-  proposalLock, draftQueue, pendingProposalId, setBatchActions, setPendingProposalId,
-  setProposalTaskDraft, setProposalOverlaps, pendingProposalBasis, setProposalError, aiNeedsKey,
+  retireProposal, setProposalError, aiNeedsKey,
   showNotice,
-  getAgentContext, requestJson, desktop, readDetail, refreshAgenda,
+  getAgentContext, requestJson, desktop, readFocusMinutes, readDetail, refreshAgenda,
 }: TurnPorts, preset?: string) {
 
     const edit = knowledgeTurn?.edit;
     const text = (edit?.text ?? preset ?? chatInput).trim();
     if (!text || chatBusy || proposalBusy) return;
+    const page = !knowledgeTurn && text === '继续查看' ? calendarPage?.current : undefined;
+    if (calendarPage) calendarPage.current = undefined;
     const isTarget = (message: ChatMessage) => !!edit && message.knowledgeSession === knowledgeTurn?.session
       && message.knowledgeTurnId === edit.turnId;
     const hasTarget = (history: ChatMessage[]) => history.some(message => message.role === 'user' && isTarget(message));
@@ -225,7 +221,7 @@ export async function sendAssistantTurn({
 
       const agentClock = () => new Date().toISOString();
       const readAgentContext = getAgentContext(agentClock);
-      const turnIntent = routeConversationIntent(text, planningDialogue.current);
+      const turnIntent = text === '继续查看' ? 'query' : routeConversationIntent(text, planningDialogue.current);
       const dialogue = planningDialogue.current;
       const leavePlanning = /只是想聊|只想聊|先别排.*聊/.test(text);
       let continuation: string | undefined;
@@ -384,11 +380,12 @@ export async function sendAssistantTurn({
         throw new Error('当前任务指代不明确，请先说出要安排的任务名称，或从任务板选择');
       const responseDetail = await readDetail();
       const agentOptions = {
+        calendarPage: page,
         askForMissingDuration: true,
         now: agentClock, selectedTaskIds: capturedTaskId.current && refersToCurrentTask(text) ? [capturedTaskId.current] : aiSchedulingTaskId ? [aiSchedulingTaskId] : [],
         dialogue: capturedTaskId.current && refersToCurrentTask(text) ? null : planningDialogue.current,
         hasPendingProposal: batchActions.length > 0,
-        responseDetail,
+        responseDetail, readFocusMinutes,
         readMemoryContext: desktop?.getPlanningMemoryContext,
         readContext: async (query: Parameters<NonNullable<typeof readAgentContext>>[0]) => {
           await saveQueue.current;
@@ -410,17 +407,13 @@ export async function sendAssistantTurn({
         const changed = 'dialogue' in agent && (agent.status === 'proposal' || JSON.stringify(agent.dialogue) !== JSON.stringify(previousPlanningDialogue));
         if (changed && batchActions.length) {
           // Changed requirements must not leave an older, still-confirmable candidate behind.
-          proposalLock.current = true;
           planningDialogue.current = invalidatePlanningDraft(planningDialogue.current, 'regenerate');
           try {
-            await draftQueue.current.catch(() => {});
-            if (desktop && pendingProposalId) await desktop.rejectPlanProposal(pendingProposalId);
-            setBatchActions([]); setPendingProposalId(null); setProposalTaskDraft(null); setProposalOverlaps(null);
-            pendingProposalBasis.current = undefined;
+            await retireProposal();
           } catch (error) {
             setProposalError('草案依据已变化，旧草案未能撤销；请先取消旧草案后继续。');
             throw error;
-          } finally { proposalLock.current = false; }
+          }
         }
         if (agent.status === 'cancelled') {
           planningContextStart.current = messages.length;
@@ -441,6 +434,7 @@ export async function sendAssistantTurn({
         return true;
       };
       const agent = await runPlanningAgent(continuation ?? text, agentOptions);
+      if (calendarPage) calendarPage.current = agent.nextPage;
       if (await handleAgentResult(agent)) return;
       if (aiNeedsKey) showNotice('尚未填写 DeepSeek API Key，当前使用本地建议');
       appendChatMessage(setChatMessages, { role: 'assistant', text: localConversationReply(turnIntent) });

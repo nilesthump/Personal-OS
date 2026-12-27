@@ -299,3 +299,21 @@ test('a corrupt guard only blocks its own draft, never an unrelated explicit pla
   await call('personal:proposal:apply', staged.id, [0], result.basis);
   assert.equal(store.readState().events[0].startTime, '09:00');
 });
+
+test('split routine selects Saturday after a busy Friday, without overriding explicit hours', async () => {
+  const value = { ...schedule.value, weekend: { startTime: '09:00', endTime: '11:00' } };
+  const record = { ...schedule, value, id: 'split', enabled: true, createdAt: clock, updatedAt: clock };
+  const config = options({ dialogue: null, readMemoryContext: async () => memory({ memories: [record] }),
+    readContext: async () => snapshots({ calendar: { events: [
+      { id: 'busy', title: '报告', date: '2030-01-04', startTime: '19:00', endTime: '21:00' },
+    ] } }) });
+  const result = proposal(await runPlanningAgent('帮我安排2030-01-04至2030-01-06复习60分钟', config));
+  assert.equal(result.input.actions[0].date, '2030-01-05');
+  assert.equal(result.input.actions[0].startTime, '09:00');
+  const explicit = proposal(await runPlanningAgent('帮我安排2030-01-05复习60分钟，14:00-16:00', config));
+  assert.equal(explicit.input.actions[0].startTime, '14:00');
+  assert.ok(!explicit.basis.memory);
+  assert.throws(() => memory({ memories: [{ ...record, value: { ...value, weekend: { startTime: '09:00', endTime: '08:00' } } }] }));
+  assert.equal(memory({ memories: [{ ...record, enabled: false }] }).preferences.length, 0);
+  assert.ok(!('weekend' in memory().preferences[0].value));
+});

@@ -9,6 +9,8 @@ export interface KnowledgeSearchQuery {
   query: string;
   category?: SearchCategory;
   folderId?: string;
+  /** Undefined includes all courses, null selects unassociated documents. */
+  courseName?: string | null;
   limit?: number;
   offset?: number;
 }
@@ -25,10 +27,12 @@ export interface KnowledgeSearchHit {
   pageNumber: number;
   category: KnowledgeCategory | DocumentCategory | null;
   categorySource: 'manual' | 'ai' | null;
+  localOcr?: boolean;
   snippet: string;
   highlights: { start: number; end: number }[];
   before: boolean;
   after: boolean;
+  additional?: Array<Pick<KnowledgeSearchHit, 'source' | 'fragment' | 'snippet' | 'highlights' | 'before' | 'after'> & { term: string }>;
 }
 export interface KnowledgeSearchResult {
   hits: KnowledgeSearchHit[];

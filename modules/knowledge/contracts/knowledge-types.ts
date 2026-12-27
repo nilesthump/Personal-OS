@@ -71,7 +71,9 @@ export interface KnowledgeDesktopApi {
   addFolder(): Promise<KnowledgeFolder | null>;
   removeFolder(id: string): Promise<void>;
   setFolderEnabled(id: string, enabled: boolean): Promise<KnowledgeFolder>;
-  scanFolder(id: string, options?: { recognize?: boolean }): Promise<KnowledgeScanResult>;
+  scanProgress?(id: string): Promise<{ phase: string; checked: number } | null>;
+  cancelScan?(id: string): Promise<boolean>;
+  scanFolder(id: string, options?: { recognize?: boolean; scanId?: string; excludedDirectories?: string[] }): Promise<KnowledgeScanResult>;
   listExplorerDirectories(folderId: string): Promise<ExplorerNode[]>;
   browseExplorer(options: ExplorerQuery): Promise<ExplorerResult>;
   getExplorerFile(folderId: string, key: string): Promise<KnowledgeFile>;
@@ -79,6 +81,9 @@ export interface KnowledgeDesktopApi {
   listFolders(): Promise<KnowledgeFolder[]>;
   listFiles(options?: KnowledgeFileQuery): Promise<KnowledgeFilePage>;
   searchFiles(query: string, options?: Omit<KnowledgeFileQuery, 'query'>): Promise<KnowledgeFilePage>;
+  previewPdfPage?(hash: string, page: number, token: string): Promise<{ text: string; page: number; token: string }>;
+  acceptPdfPage?(token: string): Promise<string>;
+  cancelPdfPage?(token: string): Promise<void>;
   parseFile(fileHash: string): Promise<DocumentStatus>;
   getStatus(fileHash: string): Promise<DocumentStatus | null>;
   getDocumentContent(fileHash: string): Promise<DocumentContent | null>;

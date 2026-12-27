@@ -44,7 +44,7 @@ const labels: Record<StudyTask['status'], string> = {
   cancelled: '已取消',
 };
 export function TaskBoard({
-  tasks,
+  tasks: committedTasks,
   events,
   courses,
   onSave,
@@ -59,6 +59,11 @@ export function TaskBoard({
   filter,
   onFilterChange,
 }: Props) {
+  // Keep an edited row mounted even when another window removes it or changes its filter.
+  const [editBasis, setEditBasis] = useState<StudyTask[] | null>(null);
+  const tasks = editBasis ?? committedTasks;
+  const changedWhileEditing = editBasis !== null && editBasis !== committedTasks &&
+    JSON.stringify(editBasis) !== JSON.stringify(committedTasks);
   useEffect(() => () => onDirty(false), [onDirty]);
   useEffect(() => {
     if (focusedTaskId)
@@ -74,10 +79,20 @@ export function TaskBoard({
     [project, setProject] = useState(''),
     [homework, setHomework] = useState(false),
     [due, setDue] = useState(''),
+    [estimate, setEstimate] = useState(''),
     [priority, setPriority] = useState<'low' | 'normal' | 'high'>('normal');
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
     [feedback, setFeedback] = useState('');
+  const [titleQuery, setTitleQuery] = useState('');
+  const [projectQuery, setProjectQuery] = useState('');
+  const [courseFilter, setCourseFilter] = useState('');
+  const matches = tasks.filter(task =>
+    taskMatchesFilter(task, filter) &&
+    task.title.toLowerCase().includes(titleQuery.trim().toLowerCase()) &&
+    (task.project ?? '').toLowerCase().includes(projectQuery.trim().toLowerCase()) &&
+    (!courseFilter || (courseFilter === 'unlinked' ? !task.courseKey : courseFilter === `key:${task.courseKey}`)),
+  );
   const scrollRef = useRef<HTMLDivElement>(null),
     editTrigger = useRef<HTMLButtonElement | null>(null),
     editAnchor = useRef<{ card: HTMLElement; offset: number } | null>(null);
@@ -99,6 +114,7 @@ export function TaskBoard({
   }, [formOpen]);
   const change = () => onDirty(true);
   function edit(trigger: HTMLButtonElement, task?: StudyTask) {
+    setEditBasis(committedTasks);
     editTrigger.current = trigger;
     const card = trigger.closest<HTMLElement>('.quest-card'),
       scroller = scrollRef.current;
@@ -125,12 +141,14 @@ export function TaskBoard({
             .slice(0, 10)
         : '',
     );
+    setEstimate(String(task?.estimatedMinutes ?? ''));
     setPriority(task?.priority ?? 'normal');
     setError('');
     setFeedback('');
     if (!task) scrollRef.current?.scrollTo({ top: 0 });
   }
   function closeForm() {
+    setEditBasis(null);
     setFormOpen(false);
     setEditing(null);
     setError('');
@@ -151,12 +169,16 @@ export function TaskBoard({
     }
   }
   const visible = tasks.filter((task) => taskMatchesFilter(task, filter));
+  const originalClock = editing?.dueAt
+    ? new Date(Date.parse(editing.dueAt) + 8 * 3600000).toISOString().slice(11, 23)
+    : '23:59:59.000';
   const form = (
     <form
       className="quest-form"
       aria-label={editing ? '编辑任务' : '新建任务'}
       onSubmit={(event) => {
         event.preventDefault();
+        if (changedWhileEditing) return;
         void run(
           async () => {
             const course = courses.find((item) => item.key === courseKey);
@@ -166,9 +188,9 @@ export function TaskBoard({
               courseKey,
               project,
               source: homework ? '课程作业' : course?.name || project || (editing?.source !== '课程作业' ? editing?.source : '') || '个人任务',
-              dueAt: due ? editing?.dueAt && new Date(Date.parse(editing.dueAt) + 8 * 3600000).toISOString().slice(0, 10) === due ? editing.dueAt : `${due}T23:59:59+08:00` : null,
+              dueAt: due ? `${due}T${originalClock}+08:00` : null,
               priority,
-              estimatedMinutes: editing?.estimatedMinutes ?? null,
+              estimatedMinutes: estimate === '' ? null : Number(estimate),
             });
             await onSave({
               ...editing,
@@ -215,7 +237,11 @@ export function TaskBoard({
             aria-label="所属课程"
             value={courseKey}
             onChange={(event) => {
-              setCourseKey(event.target.value);
+              const next = event.target.value;
+              setCourseKey(next);
+              // Drop the inferred course label only from this local draft. The original
+              // task remains intact on cancel, including any verified knowledgeSource.
+              if (!next && editing?.courseKey) setEditing({ ...editing, source: '' });
               change();
             }}
           >
@@ -250,6 +276,7 @@ export function TaskBoard({
               change();
             }}
           />
+          {due && <small>北京时间 {originalClock.slice(0, 8)} 截止</small>}
         </label>
         <label>
           优先级
@@ -267,6 +294,12 @@ export function TaskBoard({
           </select>
         </label>
       </div>
+      <label>
+        预计耗时（分钟）
+        <input aria-label="预计耗时（分钟）" type="number" min={1} max={1440} step={1}
+          placeholder="选填，1 至 1440" value={estimate}
+          onChange={event => { setEstimate(event.target.value); change(); }} />
+      </label>
       <label className="quest-homework-mark"><input type="checkbox" checked={homework} onChange={event => { setHomework(event.target.checked); change(); }} />将此任务标记为课程作业</label>
       <p>标题含“作业”或已确认的资料库作业也会进入主页截止提醒。截止日期是最后期限；执行时间另行安排。</p>
       {error && (
@@ -283,7 +316,8 @@ export function TaskBoard({
         >
           取消编辑
         </Button>
-        <Button type="submit" disabled={busy}>
+        {changedWhileEditing && <p role="alert">另一窗口已修改任务，当前草稿已保留。请复制需要的内容，取消编辑后核对最新记录。</p>}
+        <Button type="submit" disabled={busy || changedWhileEditing}>
           {editing ? '保存任务' : '创建任务'}
         </Button>
       </div>
@@ -319,6 +353,20 @@ export function TaskBoard({
             </button>
           ))}
         </fieldset>
+        <fieldset className="quest-filters" aria-label="组合检索任务" disabled={busy || formOpen}>
+          <input type="search" aria-label="检索任务标题" placeholder="任务标题" value={titleQuery}
+            onChange={event => setTitleQuery(event.target.value)} />
+          <select aria-label="筛选课程" value={courseFilter} onChange={event => setCourseFilter(event.target.value)}>
+            <option value="">所有课程</option>
+            <option value="unlinked">无关联课程</option>
+            {courses.map(course => <option value={`key:${course.key}`} key={course.key}>
+              {course.name}{courses.some(item => item.key !== course.key && item.name === course.name) ? ` · ${course.key}` : ''}
+            </option>)}
+          </select>
+          <input type="search" aria-label="检索项目" placeholder="所属项目" value={projectQuery}
+            onChange={event => setProjectQuery(event.target.value)} />
+          <button type="button" onClick={() => { setTitleQuery(''); setProjectQuery(''); setCourseFilter(''); }}>清空检索</button>
+        </fieldset>
         <div className="quest-board-message" aria-live="polite">
           {feedback && <output className="quest-feedback">{feedback}</output>}
           {error && !formOpen && (
@@ -331,7 +379,8 @@ export function TaskBoard({
       <div className="quest-scroll" ref={scrollRef} aria-label="任务列表">
         <div className="quest-list">
           {formOpen && !editing && form}
-          {visible.map((task) => {
+          {!!visible.length && !matches.length && <p className="quest-empty">没有符合这些检索条件的任务，请清空检索或调整筛选。</p>}
+          {matches.map((task) => {
             const linked = events.filter(
               (event) =>
                 event.taskId === task.id ||
@@ -470,12 +519,12 @@ export function TaskBoard({
                     size="sm"
                     variant="outline"
                     disabled={busy || formOpen}
-                    onClick={() =>
-                      void run(
-                        () => onDelete(task),
-                        '任务已删除。关联日程保留。',
-                      )
-                    }
+                    onClick={() => {
+                      const names = linked.slice(0, 5).map(item => item.title).join('、');
+                      const details = names ? `（${names}${linked.length > 5 ? '等' : ''}）` : '';
+                      if (!window.confirm(`删除任务“${task.title}”？将保留 ${linked.length} 项关联日程${details}，并解除任务关联。`)) return;
+                      void run(() => onDelete(task), '任务已删除。关联日程保留。');
+                    }}
                   >
                     删除任务
                   </Button>
@@ -486,7 +535,11 @@ export function TaskBoard({
           })}
           {!visible.length && (
             <p className="quest-empty">
-              这里还没有任务。可以先记录目标，稍后再安排时间。
+              {!tasks.length ? '这里还没有任务。可以先记录目标，稍后再安排时间。' : <>
+                当前“{TASK_FILTERS.find(([key]) => key === filter)?.[1]}”筛选下没有匹配的任务。
+                <Button variant="outline" size="sm" disabled={busy || formOpen}
+                  onClick={() => onFilterChange('all')}>查看全部</Button>
+              </>}
             </p>
           )}
         </div>

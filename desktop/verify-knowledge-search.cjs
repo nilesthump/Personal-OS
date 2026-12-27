@@ -44,6 +44,20 @@ async function fixture(run, extra = {}) {
   finally { await manager.close(); assert.equal(path.dirname(path.resolve(root)), workspace); fs.rmSync(root, { recursive: true, force: true }); }
 }
 
+void test('distant terms retain independent Unicode offsets and citations', () => fixture(async ctx => {
+  const page = '起始词' + '星🌙'.repeat(200) + '\n' + '结尾词 相邻词';
+  await ctx.add(page);
+  const result = await ctx.search('起始词 结尾词 相邻词');
+  assert.equal(result.totalPages, 1);
+  const [hit] = result.hits;
+  assert.equal(hit.additional.length, 1);
+  const [extra] = hit.additional;
+  assert.equal(extra.highlights.length, 2);
+  assert.notEqual(extra.fragment.fragmentId, hit.fragment.fragmentId);
+  assert.equal(extra.snippet, Array.from(page).slice(344).join(''));
+  assert.equal((await ctx.search('相邻词 结尾词')).hits[0].additional, undefined);
+}));
+
 void test('Chinese trigrams, two-character fallback, English substrings and same-page AND preserve page provenance', () => fixture(async ctx => {
   const file = await ctx.add('半导体材料的能带理论。 Semiconductor physics.\f半导体器件与模拟电路。');
   const full = await ctx.search('半导体'); assert.equal(full.totalPages, 2); assert.equal(full.totalFiles, 1);
@@ -75,6 +89,20 @@ void test('manual category overrides latest completed AI suggestion; unknown dif
   await ctx.manager.setFileCategory(file.hash, 'unknown'); assert.equal((await ctx.search('', { category: 'unknown' })).totalFiles, 1);
   await ctx.manager.clearFileCategory(file.hash); assert.equal((await ctx.search('半导体')).hits[0].category, 'notes');
 }));
+
+void test('course restrictions apply before totals and pagination and reflect corrections', () => fixture(async ctx => {
+  await ctx.manager.listKnowledgeCourses();
+  const first = await ctx.add('课程资料一', 'a.txt');
+  const second = await ctx.add('课程资料二', 'b.txt');
+  for (const file of [first, second]) await ctx.manager.setProfileOverride(file.hash, { category: 'note', courseName: '光学' });
+  const filtered = await ctx.search('资料', { courseName: '光学', limit: 1 });
+  assert.equal(filtered.totalPages, 2);
+  assert.equal(filtered.hits.length, 1);
+  await ctx.manager.setProfileOverride(first.hash, { category: 'note', courseName: '' });
+  assert.equal((await ctx.search('', { courseName: null })).hits[0].fileHash, first.hash);
+  assert.equal((await ctx.search('资料', { courseName: '光学', limit: 1 })).hits[0].fileHash, second.hash);
+  assert.equal((await ctx.search('资料')).totalPages, 2);
+}, { getCourses: async () => [{ name: '光学', id: 'optics' }] }));
 
 void test('folder filtering chooses an in-scope duplicate path and does not multiply page hits', () => fixture(async ctx => {
   const file = await ctx.add(), other = path.join(ctx.root, 'backup'); fs.mkdirSync(other);

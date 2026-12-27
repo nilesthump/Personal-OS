@@ -1,0 +1,12 @@
+@startuml
+hide footbox
+autonumber
+actor "用户" as p0
+participant "窗口列表" as p1
+participant "训练表单" as p2
+participant "排期服务" as p3
+p0 -> p1: 选择明日 16 点
+p1 -> p2: 预填日期、开始和时长
+p0 -> p2: 确认加入日程
+p2 -> p3: 使用最新日程检查冲突
+@enduml

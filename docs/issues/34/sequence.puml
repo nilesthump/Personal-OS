@@ -1,0 +1,12 @@
+@startuml
+hide footbox
+autonumber
+actor "用户" as p0
+participant "任务编辑器" as p1
+participant "草稿规范化" as p2
+participant "任务板" as p3
+p0 -> p1: 选择不关联课程
+p1 -> p2: 传入清空的课程键及新来源
+p2 -> p3: 返回已解绑任务
+p3 -> p0: 显示项目或个人来源
+@enduml

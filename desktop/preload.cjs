@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld('qishiDesktop', {
     addFolder: () => ipcRenderer.invoke('qishi:knowledge:add-folder'),
     removeFolder: id => ipcRenderer.invoke('qishi:knowledge:remove-folder', id),
     setFolderEnabled: (id, enabled) => ipcRenderer.invoke('qishi:knowledge:set-enabled', id, enabled),
+    scanProgress: id => ipcRenderer.invoke('qishi:knowledge:scan-progress', id),
+    cancelScan: id => ipcRenderer.invoke('qishi:knowledge:cancel-scan', id),
     scanFolder: (id, options) => ipcRenderer.invoke('qishi:knowledge:scan-folder', id, options),
     listExplorerDirectories: id => ipcRenderer.invoke('qishi:knowledge:explorer-directories', id),
     browseExplorer: options => ipcRenderer.invoke('qishi:knowledge:browse-explorer', options),
@@ -31,6 +33,9 @@ contextBridge.exposeInMainWorld('qishiDesktop', {
     listFolders: () => ipcRenderer.invoke('qishi:knowledge:list-folders'),
     listFiles: options => ipcRenderer.invoke('qishi:knowledge:list-files', options),
     searchFiles: (query, options) => ipcRenderer.invoke('qishi:knowledge:search-files', query, options),
+    previewPdfPage: (hash, page, token) => ipcRenderer.invoke('qishi:knowledge:ocr-preview', hash, page, token),
+    acceptPdfPage: token => ipcRenderer.invoke('qishi:knowledge:ocr-accept', token),
+    cancelPdfPage: token => ipcRenderer.invoke('qishi:knowledge:ocr-cancel', token),
     parseFile: hash => ipcRenderer.invoke('qishi:knowledge:parse-file', hash),
     getStatus: hash => ipcRenderer.invoke('qishi:knowledge:parse-status', hash),
     getDocumentContent: hash => ipcRenderer.invoke('qishi:knowledge:document-content', hash),
@@ -100,11 +105,15 @@ contextBridge.exposeInMainWorld('qishiDesktop', {
   } : {}),
   proactive: {
     getSnapshot: () => ipcRenderer.invoke('qishi:proactive:snapshot'),
+    checkRecent: options => ipcRenderer.invoke('qishi:proactive:check-recent', options),
     checkSuggestions: options => ipcRenderer.invoke('qishi:proactive:check', options),
+    archive: (cutoff, options) => ipcRenderer.invoke('qishi:proactive:archive', cutoff, options),
     refresh: options => ipcRenderer.invoke('qishi:proactive:refresh', options),
     updatePolicy: (input, options) => ipcRenderer.invoke('qishi:proactive:policy', input, options),
+    checkLate: options => ipcRenderer.invoke('qishi:proactive:check-late', options),
     ignore: (id, options) => ipcRenderer.invoke('qishi:proactive:ignore', id, options),
     snooze: (id, until, options) => ipcRenderer.invoke('qishi:proactive:snooze', id, until, options),
+    resumePlanning: (id, options) => ipcRenderer.invoke('qishi:proactive:resume', id, options),
     preparePlanning: (id, options) => ipcRenderer.invoke('qishi:proactive:prepare', id, options),
   },
   memory: {
@@ -133,10 +142,18 @@ contextBridge.exposeInMainWorld('qishiDesktop', {
   assistantVersion: 1,
   wellnessVersion: 1,
   syncMaterials: (collections, expectedCollections) => ipcRenderer.invoke('qishi:material:sync', { collections, expectedCollections, profileGeneration }),
+  reviewManagedMaterials: () => ipcRenderer.invoke('qishi:material:review'),
   openMaterialFolder: (id) => ipcRenderer.invoke('qishi:material:folder', id),
   removeMaterialFolder: (id) => ipcRenderer.invoke('qishi:material:remove-folder', id),
   saveState: (patch) => ipcRenderer.invoke('qishi:state:save', { profileGeneration, ...patch }),
-  agenda: { commit: command => ipcRenderer.invoke('qishi:agenda:commit', command) },
+  agenda: {
+    commit: command => ipcRenderer.invoke('qishi:agenda:commit', command),
+    subscribe: listener => {
+      const receive = () => listener();
+      ipcRenderer.on('qishi:agenda:invalidated', receive);
+      return () => ipcRenderer.removeListener('qishi:agenda:invalidated', receive);
+    },
+  },
   personalTools: {
     read: () => ipcRenderer.invoke('qishi:personal-tools:read'),
     execute: request => ipcRenderer.invoke('qishi:personal-tools:execute', request),
@@ -147,6 +164,7 @@ contextBridge.exposeInMainWorld('qishiDesktop', {
       return () => ipcRenderer.removeListener('qishi:personal-tools:changed', receive);
     },
   },
+  saveWeekCalendar: (startDate, content) => ipcRenderer.invoke('qishi:calendar:save-week', startDate, content),
   getPlanningCalendar: () => ipcRenderer.invoke('qishi:calendar:planning-facts'),
   getPersonalModels: () => ipcRenderer.invoke('qishi:personal:models'),
   createPlanProposal: (actions, taskId, expectedRevision, basis, newTask) => ipcRenderer.invoke('qishi:personal:proposal:create', actions, taskId, expectedRevision, basis, newTask),
@@ -158,7 +176,7 @@ contextBridge.exposeInMainWorld('qishiDesktop', {
   recordActivity: (command) => ipcRenderer.invoke('qishi:personal:activity', command),
   previewDailyReview: (date) => ipcRenderer.invoke('qishi:personal:review:preview', date),
   captureDailyPlan: (date) => ipcRenderer.invoke('qishi:personal:plan:capture', date),
-  generateDailyReview: (date, narrative) => ipcRenderer.invoke('qishi:personal:review:generate', date, narrative),
+  generateDailyReview: (date, narrative, expectedFacts) => ipcRenderer.invoke('qishi:personal:review:generate', date, narrative, expectedFacts),
   listDailyReviews: () => ipcRenderer.invoke('qishi:personal:review:list'),
   backupPersonalOs: () => ipcRenderer.invoke('qishi:personal:backup'),
   saveAiConfig: (config) => ipcRenderer.invoke('qishi:ai-config:save', config),

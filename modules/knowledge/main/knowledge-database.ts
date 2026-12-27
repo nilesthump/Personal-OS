@@ -99,6 +99,11 @@ export class KnowledgeDatabase {
     catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
+  // data_version tracks other connections, total_changes tracks this one.
+  explorerRevision() {
+    return this.db.prepare('SELECT total_changes() AS local, data_version AS external FROM pragma_data_version').get();
+  }
+
   listFolders(): KnowledgeFolder[] {
     const rows = this.db.prepare(`SELECT f.*,
       (SELECT COUNT(DISTINCT file_id) FROM knowledge_file_locations WHERE folder_id=f.id) AS file_count,

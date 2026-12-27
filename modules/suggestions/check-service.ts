@@ -1,3 +1,4 @@
+import { checkTopicCooldown } from './suggestion-policy';
 import { SuggestionError } from './types';
 import type { Suggestion, SuggestionService, SuggestionSnapshot, SuggestionUserWriteOptions, SuggestionVersion } from './types';
 import type { ProactiveBusinessContext, SuggestionCheckSummary } from './experience/experience-types';
@@ -6,7 +7,7 @@ import { generateTaskRiskSuggestions } from './task-risk/task-risk-suggestion-se
 import { generateDailyPlanningSuggestion } from './daily-planning/daily-planning-suggestion-service';
 import { getDailyPlanningDay } from './daily-planning/daily-planning-validation';
 
-export type SuggestionCheckScope = Readonly<{ taskRisk: boolean; dailyPlanning: boolean; riskTaskIds: readonly string[] }>;
+export type SuggestionCheckScope = Readonly<{ taskRisk: boolean; dailyPlanning: boolean; riskTaskIds: readonly string[]; recentOnly?: boolean }>;
 export type SuggestionCheckContext = Readonly<{ taskRisk: ProactiveBusinessContext['tasks']; dailyPlanning: ProactiveBusinessContext | null }>;
 export type SuggestionCheckContextReader = (scope: SuggestionCheckScope, now: string) => SuggestionCheckContext | Promise<SuggestionCheckContext>;
 export type { SuggestionCheckSummary } from './experience/experience-types';
@@ -21,18 +22,31 @@ export function createSuggestionCheckService(service: SuggestionService, readCon
   now: () => string = () => new Date().toISOString(),
   serviceAtClock: (clock: string) => SuggestionService = () => service) {
   let running = false;
-  return Object.freeze({ check: async (options: SuggestionUserWriteOptions): Promise<SuggestionCheckResult> => {
+  return Object.freeze({ check: async (options: SuggestionUserWriteOptions, recentOnly = false): Promise<SuggestionCheckResult> => {
     if (running) throw new SuggestionError('INVALID_TRANSITION', '检查正在进行，请等待本次结果。');
     running = true; const created: Suggestion[] = [], invalidated = new Set<string>();
+    let duplicate = 0, cooldown = 0;
+    const retry: string[] = [];
+    function explain() {
+      const reasons: string[] = [];
+      if (duplicate) reasons.push(`已有 ${duplicate} 条同周期记录`);
+      if (cooldown) reasons.push(`${cooldown} 项仍在冷却`);
+      if (!reasons.length) reasons.push('当前没有符合条件的事项');
+      const pending = service.listAvailableSuggestions().length;
+      if (pending) reasons.push(`另有 ${pending} 条待处理`);
+      if (retry.length) reasons.push(`最早可于 ${new Date(retry.sort()[0]).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间）复查冷却项`);
+      return reasons.join('，') + '。';
+    }
     function result(status: SuggestionCheckSummary['status'], message: string, errorCode?: string): SuggestionCheckResult {
       return Object.freeze({ snapshot: service.getSnapshot(), check: Object.freeze({ status, createdCount: created.length, invalidatedCount: invalidated.size,
-        message, ...(errorCode ? { errorCode } : {}) }) });
+        message, ...(status === 'completed' && !created.length && { explanation: explain() }), ...(errorCode ? { errorCode } : {}) }) });
     }
     try {
       const checked = validateSuggestionWriteOptions(options, true), initial = service.getSnapshot();
       same(checked.expectedVersion, initial);
       if (!initial.policy.enabled) return result('disabled', '主动辅助已关闭，请在设置中开启后再检查。');
-      const scope: SuggestionCheckScope = Object.freeze({ taskRisk: initial.policy.scenarios.task_risk, dailyPlanning: initial.policy.scenarios.daily_planning,
+      const scope: SuggestionCheckScope = Object.freeze({ taskRisk: initial.policy.scenarios.task_risk, dailyPlanning: !recentOnly && initial.policy.scenarios.daily_planning,
+        ...(recentOnly && { recentOnly }),
         riskTaskIds: Object.freeze([...new Set(initial.suggestions.filter(item => item.type === 'task_risk' && item.taskId && ['new', 'snoozed'].includes(item.status)).map(item => item.taskId!))]) });
       if (!scope.taskRisk && !scope.dailyPlanning) return result('disabled', '请先开启任务截止提醒或每日规划邀请场景。');
       const startedAt = validateSuggestionTimestamp(now());
@@ -76,12 +90,24 @@ export function createSuggestionCheckService(service: SuggestionService, readCon
       });
       if (scope.taskRisk) {
         const outcome = generateTaskRiskSuggestions(context.taskRisk, guarded, detectionAt);
+        for (const entry of outcome.suppressed) {
+          if (entry.reason === 'duplicate') { duplicate++; continue; }
+          cooldown++;
+          const gate = checkTopicCooldown(service.getSnapshot(),
+            { type: 'task_risk', topicKey: 'task-risk:' + encodeURIComponent(entry.taskId), episodeKey: entry.dedupeKey }, detectionAt);
+          if (!gate.allowed && gate.retryAt) retry.push(gate.retryAt);
+        }
         if (outcome.status !== 'completed') throw new CheckFailure(outcome.error?.code ?? 'TASK_CONTEXT_INVALID', outcome.error?.message ?? '任务风险检查未完成，请重新检查。');
       }
       if (scope.dailyPlanning) {
         const outcome = generateDailyPlanningSuggestion(context.dailyPlanning, guarded, detectionAt);
         if (['error', 'invalid_input', 'insufficient_context', 'disabled'].includes(outcome.status)) {
           throw new CheckFailure(outcome.error?.code ?? 'DAILY_CONTEXT_INVALID', outcome.error?.message ?? '每日规划邀请检查未完成，请重新检查。');
+        }
+        if (outcome.detection?.status === 'suppressed') {
+          if (outcome.detection.reason === 'duplicate') duplicate++;
+          if (outcome.detection.reason === 'cooldown') cooldown++;
+          if (outcome.detection.retryAt) retry.push(outcome.detection.retryAt);
         }
         if (outcome.detection?.status === 'suppressed' && outcome.detection.reason === 'clock_rollback') {
           throw new CheckFailure('CLOCK_ROLLBACK', '每日邀请检查检测到时钟回拨，请重新检查。');

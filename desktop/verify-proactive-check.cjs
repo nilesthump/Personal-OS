@@ -19,7 +19,47 @@ test('repeat, ignore and delete never bypass durable dedupe or change a successf
   const risk=first.suggestions[0];f.service.updateSuggestionStatus(risk.id,{status:'dismissed'},confirmed(f.service));f.service.deleteSuggestion(risk.id,confirmed(f.service));result=await f.checker.check(confirmed(f.service));assert.equal(result.check.createdCount,0);});
 test('Task Risk only reads Task associations; Calendar documents are not inspected',async t=>{const f=await fixture(t);f.enable({task_risk:true,daily_planning:false});f.personal.savePatch({tasks:[task()]});f.personal.db.prepare("UPDATE documents SET value='corrupt calendar' WHERE key='courses'").run();const result=await f.checker.check(confirmed(f.service));assert.equal(result.check.status,'completed');assert.equal(result.check.createdCount,1);assert.equal(f.scope().dailyPlanning,false);assert.equal(result.snapshot.suggestions[0].type,'task_risk');});
 test('Daily only does not inspect Task association IDs and supports a Calendar-only invitation',async t=>{const f=await fixture(t);f.enable({task_risk:false,daily_planning:true});f.personal.savePatch({events:[{id:'e1',title:'PRIVATE_CALENDAR',note:'PRIVATE_NOTE',date:'2030-01-01',startTime:'10:00',endTime:'11:00'}]});const result=await f.checker.check(confirmed(f.service));assert.equal(result.check.createdCount,1);assert.equal(result.snapshot.suggestions[0].type,'daily_planning');assert.equal(f.scope().taskRisk,false);assert.doesNotMatch(JSON.stringify(result.snapshot),/PRIVATE/);});
+test('empty, duplicate and cooldown explanations preserve the legacy summary', async t => {
+  const f = await fixture(t);
+  f.enable({ task_risk: false, daily_planning: true });
+  assert.match((await f.checker.check(confirmed(f.service))).check.explanation, /没有符合条件/);
+  f.personal.savePatch({ tasks: [task()] });
+  await f.checker.check(confirmed(f.service));
+  const repeated = await f.checker.check(confirmed(f.service));
+  assert.equal(repeated.check.message, '暂无新的建议');
+  assert.match(repeated.check.explanation, /同周期.*待处理/);
+  f.setClock('2030-01-01T16:30:00.000Z');
+  const cooled = await f.checker.check(confirmed(f.service));
+  assert.match(cooled.check.explanation, /冷却.*北京时间/);
+});
+
 test('blank date creates nothing and consumes no date ledger or storage revision',async t=>{const f=await fixture(t);f.enable();const before=f.service.getSnapshot(),result=await f.checker.check(confirmed(f.service));assert.equal(result.check.message,'暂无新的建议');assert.deepEqual(result.snapshot,before);});
+test('explicit linked review requires permission and complete, strictly late intervals', async t => {
+  const f = await fixture(t);
+  const review = (db = f.personal.db, options = confirmed(f.service)) =>
+    core.checkLateSchedules(db, f.service.getSnapshot, options, clock);
+  const denied = { exec: () => assert.fail('unexpected business read') };
+  const stale = confirmed(f.service);
+  assert.throws(() => review(denied), e => e.code === 'POLICY_DISABLED');
+  f.enable({ task_risk: true });
+  assert.throws(() => review(denied, stale), e => e.code === 'VERSION_CONFLICT');
+  assert.throws(() => review(denied, { ...confirmed(f.service), userConfirmed: false }), e => e.code === 'CONFIRMATION_REQUIRED');
+  const event = (taskId, startTime, endTime) => ({ id: taskId + startTime, title: 'PRIVATE_BLOCK',
+    taskId, date: '2030-01-02', startTime, endTime });
+  f.personal.savePatch({ tasks: [task('late'), task('mixed'), task('equal'), task('unlinked'), task('missing')],
+    events: [event('late','21:00','21:30'), event('late','22:00','22:30'), event('mixed','19:00','19:30'),
+      event('mixed','21:30','22:00'), event('equal','20:00','20:30'), event('missing','22:30','23:00')] });
+  f.personal.db.exec("UPDATE calendar_blocks SET start_at='' WHERE task_id='missing'");
+  const snapshot = f.service.getSnapshot();
+  const events = () => f.personal.db.prepare('SELECT * FROM calendar_blocks ORDER BY id').all();
+  const before = events();
+  const result = review();
+  assert.deepEqual(result.check.linkedWarnings.map(w => [w.taskId, w.reason]), [['late','late'], ['missing','incomplete']]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+  assert.deepEqual(f.service.getSnapshot(), snapshot);
+  assert.deepEqual(events(), before);
+});
+
 test('completed/cancelled/no-deadline/linked tasks do not produce new risk',async t=>{const f=await fixture(t);f.enable({task_risk:true,daily_planning:false});f.personal.savePatch({tasks:[task('completed',{status:'done'}),task('cancelled',{status:'cancelled'}),task('none',{dueAt:null}),task('linked')],events:[{id:'linked-block',taskId:'linked',title:'已安排',date:'2030-01-01',startTime:'09:00',endTime:'10:00'}]});const result=await f.checker.check(confirmed(f.service));assert.equal(result.check.createdCount,0);});
 test('explicitly rechecked completed tasks invalidate old risk without inventing new suggestions',async t=>{const f=await fixture(t);f.enable({task_risk:true,daily_planning:false});f.personal.savePatch({tasks:[task()]});await f.checker.check(confirmed(f.service));f.personal.savePatch({tasks:[task('t1',{status:'done'})]});const result=await f.checker.check(confirmed(f.service));assert.equal(result.check.invalidatedCount,1);assert.equal(result.snapshot.suggestions[0].status,'expired');});
 test('SQL save failure rolls back and the next explicit retry succeeds once',async t=>{const f=await fixture(t);f.enable();f.personal.savePatch({tasks:[task()]});f.personal.db.exec("CREATE TRIGGER reject_check BEFORE UPDATE ON documents WHEN NEW.key='proactiveSuggestions' BEGIN SELECT RAISE(FAIL,'test save failure'); END;");const before=f.service.getSnapshot();let result=await f.checker.check(confirmed(f.service));assert.equal(result.check.status,'error');assert.equal(result.check.errorCode,'STORAGE_ERROR');assert.equal(result.check.createdCount,0);assert.deepEqual(result.snapshot,before);
@@ -29,6 +69,24 @@ test('partial save receipts are truthful and retry creates only the missing Dail
 test('authorization change during an awaited read rejects all writes from old Context',async t=>{const f=await fixture(t);f.enable();f.personal.savePatch({tasks:[task()]});let release;const checker=core.createSuggestionCheckService(f.service,(scope,at)=>new Promise(resolve=>{release=()=>resolve(f.read(scope,at));}),()=>clock);const pending=checker.check(confirmed(f.service));f.service.updatePolicy({enabled:false},confirmed(f.service));release();const result=await pending;assert.equal(result.check.status,'error');assert.equal(result.check.errorCode,'VERSION_CONFLICT');assert.equal(result.check.createdCount,0);assert.equal(f.service.listSuggestions().length,0);});
 test('concurrent checks are rejected, not queued as a second automatic run',async t=>{const f=await fixture(t);f.enable();let release;const checker=core.createSuggestionCheckService(f.service,(scope,at)=>new Promise(resolve=>{release=()=>resolve(f.read(scope,at));}),()=>clock);const first=checker.check(confirmed(f.service));await assert.rejects(checker.check(confirmed(f.service)),error=>error.code==='INVALID_TRANSITION');release();await first;});
 test('unconfirmed or stale user commands cannot read Context',async t=>{const f=await fixture(t);f.enable();const stale=confirmed(f.service);f.service.updatePolicy({scenarios:{daily_planning:false}},confirmed(f.service));let result=await f.checker.check(stale);assert.equal(result.check.errorCode,'VERSION_CONFLICT');result=await f.checker.check({...confirmed(f.service),userConfirmed:false});assert.equal(result.check.errorCode,'CONFIRMATION_REQUIRED');assert.equal(f.reads(),0);});
+test('recent-only scan scopes before the 100-row cap and rechecks existing reminders', async t => {
+  const f = await fixture(t); f.enable();
+  const distant = Array.from({ length: 100 }, (_, i) => task('far' + i, { dueAt: null }));
+  f.personal.savePatch({ tasks: [...distant, task()] });
+  const recent = () => f.checker.check(confirmed(f.service), true);
+  const result = await recent();
+  assert.equal(result.check.createdCount, 1);
+  assert.equal(f.scope().dailyPlanning, false);
+  f.personal.savePatch({ tasks: [...distant, task('t1', { status: 'done', dueAt: null })] });
+  assert.equal((await recent()).check.invalidatedCount, 1);
+  const rows = Array.from({ length: 101 }, (_, i) => task('near' + i));
+  f.personal.savePatch({ tasks: rows });
+  assert.equal((await recent()).check.status, 'error');
+  const scope = { taskRisk: true, dailyPlanning: false, riskTaskIds: [], recentOnly: true };
+  f.personal.savePatch({ tasks: rows.slice(0, 100) });
+  assert.equal(f.read(scope, clock).taskRisk.tasks.length, 100);
+});
+
 test('overflow and corrupt Context are failures rather than empty success; no partial generation',async t=>{const f=await fixture(t);f.enable();f.personal.savePatch({tasks:Array.from({length:101},(_,i)=>task(`t${i}`))});let result=await f.checker.check(confirmed(f.service));assert.equal(result.check.status,'error');assert.equal(result.check.createdCount,0);f.personal.savePatch({tasks:[task()]});f.personal.db.prepare("UPDATE documents SET value='bad JSON' WHERE key='courses'").run();result=await f.checker.check(confirmed(f.service));assert.equal(result.check.status,'error');assert.equal(result.check.createdCount,0);});
 test('Beijing midnight during the read aborts before either scene writes',async t=>{const f=await fixture(t);f.enable();f.setClock('2030-01-01T15:59:59.000Z');
   let now='2030-01-01T15:59:59.000Z';const crossing=core.createSuggestionCheckService(f.service,(scope,at)=>{const data=f.read(scope,at);now='2030-01-01T16:00:00.000Z';return data;},()=>now);const result=await crossing.check(confirmed(f.service));assert.equal(result.check.status,'error');assert.equal(result.check.createdCount,0);});

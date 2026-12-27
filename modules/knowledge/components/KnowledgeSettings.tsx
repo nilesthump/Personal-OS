@@ -1,5 +1,8 @@
 'use client';
+import { useScanExclusions } from './ScanExclusions';
+import { useFolderScan } from './useFolderScan';
 
+import { folderLabel } from './folder-label';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import type { KnowledgeDesktopApi, KnowledgeFilePage, KnowledgeFolder } from '../contracts/knowledge-types';
@@ -9,7 +12,7 @@ import { KnowledgeSearch } from './KnowledgeSearch';
 import { KnowledgeDocumentProfile } from './KnowledgeDocumentProfile';
 import { KnowledgeAssignmentSections } from './KnowledgeAssignmentSections';
 import type { KnowledgeCourse } from '../contracts/analysis/analysis-types';
-import { CURRENT_PARSER_VERSION } from '../contracts/parser/document-types';
+import { currentParser } from '../contracts/parser/document-types';
 import './knowledge-settings.css';
 import { KnowledgeExplorer } from './KnowledgeExplorer';
 import type { AssignmentTaskActions } from '../contracts/tasks/assignment-task-types';
@@ -77,23 +80,28 @@ function KnowledgeAdvancedSettings({ api, taskActions }: { api?: KnowledgeDeskto
     catch (cause) { setError(errorMessage(cause)); }
     finally { lock.current = false; setBusy(false); setRevision(value => value + 1); }
   }
+  const folderScan = useFolderScan(api);
+  const exclusions = useScanExclusions();
   async function scan(id: string): Promise<string> {
-    const result = await api!.scanFolder(id);
+    if (!exclusions.confirmScan()) return '已取消扫描';
+    const result = await folderScan.scan(id, exclusions.paths.length ? { excludedDirectories: exclusions.paths } : undefined);
     return `扫描完成：${result.folder.fileCount} 个不同文件，${result.scannedFiles} 个文件位置。${result.skippedLinks ? `已跳过 ${result.skippedLinks} 个符号链接。` : ''}`;
   }
 
   if (!api) return <section className="knowledge-panel"><h2>External Library · Indexed Folder</h2><p>外部目录索引仅在桌面应用中可用。请在桌面版添加资料目录。</p></section>;
   return <section className="knowledge-panel" aria-label="外部资料库设置" aria-busy={busy || loading}>
     <header><div><h2>External Library · Indexed Folder</h2><p>资料保留在原目录，按需提取文本并保存在本机。</p></div>
+      {exclusions.editor}
       <Button disabled={busy} onClick={() => void run(async () => {
         const folder = await api.addFolder();
         if (!folder) return '';
         if (!folder.enabled) return '该目录已添加但处于暂停状态，请先恢复索引。';
         return scan(folder.id);
       })}>{busy ? '正在处理…' : '添加资料目录'}</Button></header>
+    {folderScan.controls}
     <div className="knowledge-summary"><strong>0 MB 复制空间</strong><span>支持 PDF、DOCX、PPTX、TXT、MD · 手动扫描子目录</span></div>
     <p className="knowledge-help">相同内容只计为一个文件；不同路径仍会保留。移除目录只移除索引，原文件不受影响。暂停目录保留上次索引。</p>
-    <p className="knowledge-help">点击“解析文本”后保存页文本，列表仅显示状态和页数。DOCX、TXT、MD 按一个逻辑文本页提取；扫描图片 PDF 暂不识别文字。</p>
+    <p className="knowledge-help">点击“解析文本”后保存页文本，列表仅显示状态和页数。DOCX、TXT、MD 按一个逻辑文本页提取；扫描图片 PDF 可在文件详情按页启动本地 OCR。</p>
     <p className="knowledge-analysis-disclosure">AI 文档分析按需运行，发送文件名、有限目录名、标题、匹配的课程名称和最多 8 页的文字片段（9,600 字符）；
       仅在判断不确定时补充至最多 12 页（14,400 字符），每次操作最多两轮。接口：{analyzer.configured ? `${analyzer.service}，模型 ${analyzer.model}` : '尚未配置'}。
       扫描、解析不会自动发送；相同内容与解析/分析版本复用缓存，更换模型需主动“重新分析”。</p>
@@ -102,7 +110,7 @@ function KnowledgeAdvancedSettings({ api, taskActions }: { api?: KnowledgeDeskto
         const result = await api.analyzeUnanalyzed({ limit: 20 }); return `本批加入 ${result.queued} 个文件，尚有 ${result.remaining} 个未分析资料。${result.errors.join('；')}`;
       })}>分析未分析资料（最多20）</Button>
       <label htmlFor={`${searchId}-analysis-folder`}>分析目录</label><select id={`${searchId}-analysis-folder`} value={analysisFolderId} onChange={event => setAnalysisFolderId(event.target.value)}>
-        <option value="">请选择目录</option>{folders.filter(folder => folder.enabled).map(folder => <option key={folder.id} value={folder.id}>{folderName(folder.path)}</option>)}
+        <option value="">请选择目录</option>{folders.filter(folder => folder.enabled).map(folder => <option key={folder.id} value={folder.id}>{folderLabel(folder, folders)}</option>)}
       </select>
       <Button size="sm" variant="outline" disabled={busy || !analyzer.configured || !analysisFolderId} onClick={() => void run(async () => {
         const result = await api.analyzeUnanalyzed({ folderId: analysisFolderId, limit: 20 }); return `当前目录本批加入 ${result.queued} 个文件，尚有 ${result.remaining} 个未分析资料。${result.errors.join('；')}`;
@@ -131,7 +139,7 @@ function KnowledgeAdvancedSettings({ api, taskActions }: { api?: KnowledgeDeskto
         </div>
       </article>)}
     </div>
-    <KnowledgeSearch api={api} folders={folders} revision={revision} />
+    <KnowledgeSearch courses={courses} api={api} folders={folders} revision={revision} />
     <div className="knowledge-search"><label htmlFor={searchId}>搜索已索引文件</label><input id={searchId} value={query} maxLength={500}
       placeholder="按文件名或路径搜索" onChange={event => { setQuery(event.target.value); setOffset(0); }} />
       <Button size="sm" variant="outline" disabled={busy || loading} onClick={() => setRevision(value => value + 1)}>刷新列表</Button></div>
@@ -140,8 +148,8 @@ function KnowledgeAdvancedSettings({ api, taskActions }: { api?: KnowledgeDeskto
       <strong>{file.filename}</strong><span>{file.extension.toUpperCase()} · {(file.size / 1024).toFixed(1)} KB</span>
       <div className="knowledge-parse-row"><span className={`knowledge-parse-status ${file.document?.status || 'unparsed'}`}>
         {parseLabel(file.document)}{file.document?.status === 'completed' && ` · ${pageLabel(file.document)}`}</span>
-        {file.document?.status === 'completed' && file.document.parserVersion !== CURRENT_PARSER_VERSION && <span className="knowledge-parse-error">解析版本已更新，请重新解析。</span>}
-        {(file.document?.status !== 'completed' || file.document.parserVersion !== CURRENT_PARSER_VERSION) && <Button size="sm" variant="outline"
+        {file.document?.status === 'completed' && !currentParser(file.document.parserVersion) && <span className="knowledge-parse-error">解析版本已更新，请重新解析。</span>}
+        {(file.document?.status !== 'completed' || !currentParser(file.document.parserVersion)) && <Button size="sm" variant="outline"
           disabled={busy || file.document?.status === 'pending' || file.document?.status === 'processing'}
           onClick={() => void run(async () => { await api.parseFile(file.hash); return '文档已加入解析队列。'; })}>
           {file.document?.status === 'failed' ? '重试解析' : '解析文本'}</Button>}

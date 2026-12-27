@@ -1,3 +1,4 @@
+import { canDeferInvitation } from '../daily-planning/snooze-window';
 import { SuggestionError } from '../types';
 import type { Suggestion, SuggestionService, SuggestionSnapshot, SuggestionUserWriteOptions } from '../types';
 import { checkScenarioPolicy, checkTopicCooldown } from '../suggestion-policy';
@@ -18,13 +19,13 @@ export function createProactiveExperience(service: SuggestionService, readFacts:
     }
     return snapshot;
   }
-  function eligible(snapshot: SuggestionSnapshot, id: string, clock: string): Suggestion {
+  function eligible(snapshot: SuggestionSnapshot, id: string, clock: string, resume = false): Suggestion {
     validateSuggestionId(id);
     const item = snapshot.suggestions.find(record => record.id === id);
     if (!item) throw new SuggestionError('NOT_FOUND', '建议已不存在，请重新载入。');
     if (!checkScenarioPolicy(snapshot.policy, key(item)).allowed) throw new SuggestionError('POLICY_DISABLED', '请先开启主动辅助及对应场景；尚未读取业务数据。');
     if (snapshot.lastMutationAt !== null && clock < snapshot.lastMutationAt) throw new SuggestionError('CLOCK_ROLLBACK', '请核对系统时间后重新载入。');
-    if (item.expiresAt <= clock || !['new', 'snoozed'].includes(item.status)) throw new SuggestionError('INVALID_TRANSITION', '此建议当前不可开始处理，请重新载入。');
+    if (item.expiresAt <= clock || (resume ? item.status !== 'accepted' : !['new', 'snoozed'].includes(item.status))) throw new SuggestionError('INVALID_TRANSITION', '此建议当前不可开始处理，请重新载入。');
     return item;
   }
   function draft(item: Suggestion, snapshot: SuggestionSnapshot, clock: string): ProactivePlanningDraft {
@@ -56,8 +57,13 @@ export function createProactiveExperience(service: SuggestionService, readFacts:
     },
     ignore: (id: string, options: SuggestionUserWriteOptions) => { service.updateSuggestionStatus(id, { status: 'dismissed' }, options); return service.getSnapshot(); },
     snooze: (id: string, until: string, options: SuggestionUserWriteOptions) => {
+      const snapshot = current(options);
+      const item = snapshot.suggestions.find(record => record.id === id);
+      if (item && !canDeferInvitation(item, snapshot.policy, validateSuggestionTimestamp(now())))
+        throw new SuggestionError('COOLDOWN_ACTIVE', '邀请到期前没有可用的恢复时间，请直接处理或忽略。');
       service.updateSuggestionStatus(id, { status: 'snoozed', snoozedUntil: until }, options); return service.getSnapshot();
     },
+    archive: service.archive,
     refresh: (options: SuggestionUserWriteOptions) => {
       let snapshot = current(options); const clock = validateSuggestionTimestamp(now());
       service.expireSuggestions({ expectedVersion: version(snapshot) }); snapshot = service.getSnapshot();
@@ -73,6 +79,15 @@ export function createProactiveExperience(service: SuggestionService, readFacts:
         service.updateSuggestionStatus(record.id, { status: 'new' }, { expectedVersion: version(snapshot) }); snapshot = service.getSnapshot();
       }
       return snapshot;
+    },
+    resumePlanning: (id: string, options: SuggestionUserWriteOptions) => {
+      const snapshot = current(options), clock = validateSuggestionTimestamp(now());
+      const item = eligible(snapshot, id, clock, true);
+      if (hasPendingProposal()) throw new SuggestionError('INVALID_TRANSITION', '请先处理已有方案。');
+      const prepared = draft(item, snapshot, clock);
+      eligible(current(options), id, validateSuggestionTimestamp(now()), true);
+      if (hasPendingProposal()) throw new SuggestionError('INVALID_TRANSITION', '已有待确认方案，请先核对。');
+      return Object.freeze({ snapshot, draft: prepared });
     },
     preparePlanning: (id: string, options: SuggestionUserWriteOptions) => {
       let snapshot = current(options); const clock = validateSuggestionTimestamp(now()), item = eligible(snapshot, id, clock);

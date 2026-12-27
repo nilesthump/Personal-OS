@@ -28,11 +28,72 @@ void (async () => {
     try { await run(ctx); assert.equal(aiCalls,0); }
     finally { await manager.close(); assert.equal(path.dirname(path.resolve(root)),workspace); fs.rmSync(root,{recursive:true,force:true}); }
   }
+  void test('reuse one global snapshot across pages until the next write', () => fixture(async ctx => {
+    for (let i = 0; i < 60; i++) ctx.write('课件/' + i + '.txt');
+    await ctx.scan();
+    const explorer = ctx.manager.database.explorer;
+    const snapshot = explorer.snapshot.bind(explorer);
+    let calls = 0;
+    explorer.snapshot = (...args) => { calls++; return snapshot(...args); };
+    const pages = () => [0, 20, 40].map(offset => ctx.browse({ query: '.txt', offset, limit: 20 }));
+    const start = performance.now();
+    const uncached = [0, 20, 40].map(offset => {
+      ctx.manager.explorerCache = undefined;
+      return ctx.browse({ query: '.txt', offset, limit: 20 });
+    });
+    const mid = performance.now();
+    assert.equal(calls, 3);
+    ctx.manager.explorerCache = undefined;
+    const actual = pages();
+    console.log('60 files / 3 pages, uncached and cached ms', mid - start, performance.now() - mid);
+    assert.deepEqual(actual, uncached);
+    assert.equal(calls, 4);
+    actual[0].entries[0].name = '修改返回副本';
+    assert.deepEqual(pages(), uncached);
+    ctx.write('新资料.txt');
+    await ctx.manager.scanFolder(ctx.folder.id);
+    assert.equal(pages()[0].total, 61);
+    assert.equal(calls, 5);
+  }));
   void test('recursive snapshot includes empty/nested folders and all regular formats, with unsupported preview status', () => fixture(async ctx => {
     fs.mkdirSync(path.join(ctx.source,'空目录')); for (const extension of ['pdf','ppt','pptx','doc','docx','txt','md','zip','png']) ctx.write(`星光场与磁性材料/课件/demo.${extension}`,extension);
     await ctx.scan(); const dirs = ctx.manager.listExplorerDirectories(ctx.folder.id); assert(dirs.some(node=>node.name==='空目录')); assert(dirs.some(node=>node.name==='课件'));
     const all = ctx.browse({query:'demo'}); assert.equal(all.total,9); assert.equal(all.summary.files,9); assert.equal(all.summary.unsupported,4);
     assert.equal(all.entries.find(node=>node.extension==='ppt').category,'lecture_slide'); assert.equal(ctx.parses,0);
+  }));
+  void test('excluded subtrees leave other copies intact and can be indexed again', () => fixture(async ctx => {
+    ctx.write('资料/build/独有.txt', '独有内容');
+    ctx.write('资料/build/重复.txt', '相同内容');
+    ctx.write('资料/build2/有效.txt', '相同内容');
+    await ctx.scan(true);
+    const id = ctx.folder.id;
+    for (const bad of ['..', '/资料', 'C:/build', '目录/../目录']) {
+      await assert.rejects(ctx.manager.scanFolder(id, { excludedDirectories: [bad] }), /相对/);
+    }
+    await ctx.manager.scanFolder(id, { excludedDirectories: ['资料/build'] });
+    assert.equal(ctx.browse().summary.files, 1);
+    assert.equal((await ctx.manager.searchDocuments({ query: '独有内容' })).totalFiles, 0);
+    assert.equal((await ctx.manager.searchDocuments({ query: '相同内容' })).totalFiles, 1);
+    assert(fs.existsSync(path.join(ctx.source, '资料/build/独有.txt')));
+    await ctx.manager.scanFolder(id);
+    assert.equal(ctx.browse().summary.files, 3);
+  }));
+  void test('cancel a live scan after the first file without publishing a partial snapshot', () => fixture(async ctx => {
+    ctx.write('old.txt');
+    await ctx.scan();
+    for (let i = 0; i < 80; i++) ctx.write(i + '.txt');
+    const id = ctx.folder.id;
+    const scan = ctx.manager.scanFolder(id, { scanId: 'job' });
+    const cancelled = assert.rejects(scan, /取消/);
+    while (ctx.manager.scanProgress('job')?.checked === 0) await new Promise(resolve => setImmediate(resolve));
+    assert(ctx.manager.scanProgress('job').checked > 0);
+    assert.equal(ctx.manager.cancelScan('other'), false);
+    assert(ctx.manager.cancelScan('job'));
+    await cancelled;
+    assert.equal(ctx.manager.scanProgress('job'), null);
+    assert.equal(ctx.browse().summary.files, 1);
+    await ctx.manager.scanFolder(id);
+    assert.equal(ctx.browse().summary.files, 81);
   }));
   void test('physical directory browsing, parent navigation and global recursive filename search use indexed locations', () => fixture(async ctx => {
     ctx.write('课程/课件/a.pdf'); ctx.write('课程/笔记/b.md'); await ctx.scan();
@@ -91,6 +152,19 @@ void (async () => {
     const file=ctx.manager.getExplorerFile(ctx.folder.id,entry.key); assert.deepEqual(file.assignmentSections.map(section=>[section.sectionType,section.pageStart,section.pageEnd]),[['assignment',2,3],['solution',4,4]]);
     await ctx.manager.reviewAssignmentSection(file.assignmentSections[0].id,'confirmed'); assert.equal(ctx.browse({query:'2.2 磁畴.pdf'}).entries[0].hasAssignment,true);
     assert.equal(result.groups[0].categories.find(group=>group.category==='assignment').count,1); assert.equal(ctx.parses,1);
+  }));
+  void test('failure list exposes reasons and recovers one file without reparsing successful ones', () => fixture(async ctx => {
+    const source = ctx.write('nested/bad.pdf', 'broken');
+    ctx.write('ready.txt', 'ok');
+    await ctx.scan(true);
+    const page = ctx.browse({ failedOnly: true });
+    assert.equal(page.total, 1);
+    assert(page.entries[0].failure.reason);
+    fs.writeFileSync(source, 'readable');
+    await ctx.manager.scanFolder(ctx.folder.id, { recognize: true });
+    await ctx.manager.whenIdle();
+    assert.equal(ctx.browse({ failedOnly: true }).total, 0);
+    assert.equal(ctx.parses, 3);
   }));
   void test('one failed parse does not interrupt scan/other files; unchanged failures are not repeatedly reparsed', () => fixture(async ctx => {
     ctx.write('a-bad.pdf','broken'); ctx.write('b-good.txt','Homework\n1. Explain'); ctx.write('c-old.ppt','unparsed old office'); await ctx.scan(true);

@@ -87,7 +87,7 @@ function takeDate(text: string, todayIso: string): DateTake {
     return { rest: text, token: match[0].trim(), error: '日期无效，请检查年月日' };
   }
   // 月日：10月3日 / 10月3号 / 10-3。默认今年，已过顺延一年；后面紧跟点/冒号的（如“1-2点”）不当日期。
-  match = text.match(/(?<!第)(\d{1,2})\s*[月/-]\s*(\d{1,2})\s*[日号]?(?![点时:：])/);
+  match = text.match(/(?<![第\d:：])(\d{1,2})\s*[月/-]\s*(\d{1,2})(?!\d|\s*[点时:：])\s*[日号]?/);
   if (match && match.index !== undefined) {
     const iso = `${todayIso.slice(0, 4)}-${pad(Number(match[1]))}-${pad(Number(match[2]))}`;
     if (isValidIso(iso)) {
@@ -141,7 +141,8 @@ const periodText = '凌晨|早上|早晨|上午|中午|下午|傍晚|晚上';
 const numeralText = '\\d{1,2}|[零一二两三四五六七八九十]{1,3}';
 // 分钟的裸中文数字带排除词，避免“三点三楼”把“三”当成分钟；
 // “中文数字+分”排除“钟/头”，让“十分钟”留给时长解析。
-const minuteText = '半|一刻|三刻|\\d{1,2}\\s*分?|(?:[零一二三四五六七八九十]{1,3})\\s*分(?![钟头])|(?:[零一二三四五六七八九十]{1,3})(?![楼层号座室排])';
+const minuteNumber = '(?:\\d{1,2}|[零一二三四五六七八九十]{1,3})';
+const minuteText = `半|一刻|三刻|${minuteNumber}\\s*分(?![钟头])|${minuteNumber}(?![\\d零一二三四五六七八九十]|\\s*(?:[楼层号座室排分]|小时|钟头))`;
 const clockSource = `(${periodText})?\\s*(${numeralText})\\s*(?:点|时|[:：])\\s*(${minuteText})?`;
 
 function adjustHour(period: string | undefined, hour: number): number | null {
@@ -178,7 +179,7 @@ function takeTime(text: string, fallbackPeriod?: string): TimeTake {
 
 // 结束时间：“下午三点到五点”里的“到五点”；结尾未写时段时沿用开始时间的时段。
 function takeEndTime(text: string, inheritPeriod: string | undefined): TimeTake {
-  const match = text.match(new RegExp(`(?:到|至|~|～|—|–)\\s*${clockSource}`));
+  const match = text.match(new RegExp(`(?:到|至|~|～|—|–|-)\\s*${clockSource}`));
   if (!match || match.index === undefined) return { rest: text };
   const hourRaw = cnNumber(match[2] ?? '');
   const minute = parseMinute(match[3]);
@@ -241,6 +242,8 @@ export function parseQuickEvent(input: string, todayIso: string): QuickParseResu
   }
 
   // “今晚八点”的时段词已被日期片段带走，用“晚上”兜底；“今晚/明晚”没写钟点默认 19:00。
+  // 日期已经取出。只给明确带钟点单位的简写区间补起点，例如“8-10点”。
+  rest = rest.replace(/(?<![\d:：])(\d{1,2})\s*-\s*(?=\d{1,2}\s*[点时])/, '$1点-');
   const timePart = takeTime(rest, datePart.evening ? '晚上' : undefined);
   rest = timePart.rest;
   if (timePart.time) {
@@ -255,8 +258,11 @@ export function parseQuickEvent(input: string, todayIso: string): QuickParseResu
   }
 
   const durationPart = takeDuration(rest);
-  rest = durationPart.rest;
-  const duration = durationPart.minutes !== undefined && durationPart.minutes >= 5 && durationPart.minutes <= 480 ? durationPart.minutes : undefined;
+  const duration = durationPart.minutes;
+  const invalidToken = rest.match(/[-−]\s*\d+(?:\.\d+)?\s*(?:分钟|小时|钟头)|\d+\.\d+\s*分钟|(?<![\d.])(?:零|0+)\s*(?:分钟|小时|钟头)/)?.[0];
+  if (invalidToken || (duration !== undefined && (duration < 5 || duration > 480))) {
+    return { error: '请将日程时长设为 5 至 480 分钟', matched: { ...result.matched, duration: invalidToken ?? durationPart.token } };
+  }
   if (duration !== undefined) result.matched.duration = durationPart.token;
 
   if (result.startTime && !result.endTime) {
@@ -264,7 +270,7 @@ export function parseQuickEvent(input: string, todayIso: string): QuickParseResu
     result.endTime = end >= 1440 ? '23:59' : `${pad(Math.floor(end / 60))}:${pad(end % 60)}`;
   }
 
-  const title = cleanTitle(rest);
+  const title = cleanTitle(durationPart.rest);
   if (title) result.title = title.slice(0, 60);
   if (!result.date && !result.startTime && !result.title) return null;
   return result;

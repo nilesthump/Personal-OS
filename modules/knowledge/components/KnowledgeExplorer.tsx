@@ -1,5 +1,7 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
+import { useFolderScan } from './useFolderScan';
+import { useScanExclusions } from './ScanExclusions';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import type {
   KnowledgeDesktopApi,
@@ -17,6 +19,8 @@ import {
   DOCUMENT_CATEGORY_LABELS,
   type KnowledgeCourse,
 } from '../contracts/analysis/analysis-types';
+import { ParseFailures } from './ParseFailures';
+import { PdfOcr } from './PdfOcr';
 import { KnowledgeSearch } from './KnowledgeSearch';
 import { KnowledgeDocumentProfile } from './KnowledgeDocumentProfile';
 import { KnowledgeAssignmentSections } from './KnowledgeAssignmentSections';
@@ -51,7 +55,6 @@ export function KnowledgeExplorer({
   taskActions?: AssignmentTaskActions;
 }) {
   const [folders, setFolders] = useState<KnowledgeFolder[]>([]),
-    [directories, setDirectories] = useState<ExplorerNode[]>([]),
     [courses, setCourses] = useState<KnowledgeCourse[]>([]);
   const [folderId, setFolderId] = useState(''),
     [directoryKey, setDirectoryKey] = useState('');
@@ -66,7 +69,16 @@ export function KnowledgeExplorer({
   const [sort, setSort] = useState<ExplorerQuery['sort']>('name'),
     [direction, setDirection] = useState<'asc' | 'desc'>('asc'),
     [offset, setOffset] = useState(0);
-  const [storedResult, setResult] = useState<ExplorerResult | null>(null),
+  const request = useMemo(() => ({
+    folderId: virtual ? '' : folderId, directoryKey, query, category, course,
+    sourceKey, sort, direction, limit: 25, offset,
+  }), [api, folderId, virtual, directoryKey, query, category, course, sourceKey, sort, direction, offset]);
+  const [browseError, setBrowseError] = useState('');
+  const [snapshot, setSnapshot] = useState<{
+    request: typeof request; directories: ExplorerNode[]; result: ExplorerResult;
+  } | null>(null);
+  const directories = snapshot?.request === request ? snapshot.directories : [];
+  const
     [selected, setSelected] = useState<KnowledgeFile | null>(null),
     [selectedKey, setSelectedKey] = useState('');
   const [detailRequest, setDetailRequest] = useState(0),
@@ -81,13 +93,14 @@ export function KnowledgeExplorer({
     [error, setError] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const lock = useRef(false);
+  const [showFailures, setShowFailures] = useState(false);
   const [scanning, setScanning] = useState(false);
   const folder = folders.find((item) => item.id === folderId),
     current = folder
       ? (directories.find((node) => node.key === directoryKey) ??
         directories.find((node) => node.parentKey === ''))
       : undefined;
-  const result = folderId ? storedResult : null;
+  const result = folderId && snapshot?.request === request ? snapshot.result : null;
   const selectedEntry = result?.entries.find(
     (entry) => entry.key === selectedKey && entry.folderId === selectedFolderId,
   );
@@ -117,51 +130,27 @@ export function KnowledgeExplorer({
   useEffect(() => {
     if (!api || !folderId) return;
     let active = true;
+    setLoading(true);
+    setBrowseError('');
     const timer = setTimeout(() => {
-      setLoading(true);
       void Promise.all([
         api.listExplorerDirectories(folderId),
-        api.browseExplorer({
-          folderId: virtual ? '' : folderId,
-          directoryKey,
-          query,
-          category,
-          course,
-          sourceKey,
-          sort,
-          direction,
-          limit: 25,
-          offset,
-        }),
-      ])
-        .then(([nodes, next]) => {
-          if (active) {
-            setDirectories(nodes);
-            setResult(next);
-            if (offset && offset >= next.total) setOffset(0);
-          }
-        })
-        .catch((cause) => active && setError(errorText(cause)))
-        .finally(() => active && setLoading(false));
+        api.browseExplorer(request),
+      ]).then(([nodes, next]) => {
+        if (!active) return;
+        setSnapshot({ request, directories: nodes, result: next });
+        if (offset && offset >= next.total) setOffset(0);
+      }).catch(cause => {
+        if (!active) return;
+        setSnapshot(null);
+        setBrowseError(errorText(cause));
+      }).finally(() => active && setLoading(false));
     }, 150);
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [
-    api,
-    folderId,
-    directoryKey,
-    query,
-    category,
-    course,
-    sourceKey,
-    virtual,
-    sort,
-    direction,
-    offset,
-    revision,
-  ]);
+  }, [api, folderId, offset, request, revision]);
   useEffect(() => {
     if (!api || !folderId || !selectedKey) return;
     let active = true;
@@ -247,10 +236,13 @@ export function KnowledgeExplorer({
     setSelectedKey('');
     setSelected(null);
   }
+  const exclusions = useScanExclusions();
+  const folderScan = useFolderScan(api);
   async function scan(id: string) {
+    if (!exclusions.confirmScan()) return '已取消扫描';
     setScanning(true);
     try {
-      const next = await api!.scanFolder(id, { recognize: true });
+      const next = await folderScan.scan(id, { recognize: true, ...(exclusions.paths.length ? { excludedDirectories: exclusions.paths } : {}) });
       return `扫描完成：${next.scannedFiles} 个文件位置；正在本机识别新增或变化的文档。`;
     } finally {
       setScanning(false);
@@ -272,6 +264,8 @@ export function KnowledgeExplorer({
       <header>
         <div>
           <h2>我的资料文件夹</h2>
+          {exclusions.editor}
+          {folderScan.controls}
           <p>浏览电脑上已有的资料，按课程和类型查找。原文件始终留在原目录。</p>
         </div>
         <div className="knowledge-actions">
@@ -321,6 +315,10 @@ export function KnowledgeExplorer({
         <span>扫描全部子文件夹 · 识别在本机完成 · 不自动调用 AI</span>
       </div>
       {notice && <output className="knowledge-notice">{notice}</output>}
+      {browseError && folderId && <div role="alert" className="knowledge-error">
+        目录加载失败：{browseError}
+        <Button size="sm" onClick={() => setRevision(value => value + 1)}>重试加载目录</Button>
+      </div>}
       {error && (
         <p ref={errorRef} role="alert" className="knowledge-error">
           {error}
@@ -334,7 +332,9 @@ export function KnowledgeExplorer({
             .join(' · ')}
           <br />
           已识别：{result.summary.recognized} · 待识别：{result.summary.pending}{' '}
-          · 解析失败：{result.summary.failed} · 暂不支持预览：
+          · <button type="button" aria-expanded={showFailures} onClick={() => setShowFailures(value => !value)}>
+            解析失败：{result.summary.failed}
+          </button> · 暂不支持预览：
           {result.summary.unsupported}
           {result.summary.missing > 0 &&
             ` · 文件已不存在：${result.summary.missing}`}
@@ -342,6 +342,8 @@ export function KnowledgeExplorer({
             ` · 正在本地识别 ${result.recognition.processed}/${result.recognition.total}`}
         </p>
       )}
+      {showFailures && <ParseFailures api={api} key={virtual ? 'all' : folderId}
+        folderId={virtual ? '' : folderId} revision={revision} onRefresh={() => setRevision(value => value + 1)} />}
       {reviewOpen ? (
         <KnowledgeReviewPanel
           api={api}
@@ -778,6 +780,9 @@ export function KnowledgeExplorer({
                     <p>暂不支持预览；可以使用系统默认程序打开原文件。</p>
                   ) : (
                     <>
+                      {selected.document?.parserType === 'pdf' && selected.document.status === 'completed' &&
+                        <PdfOcr api={api} key={selected.hash} hash={selected.hash} pages={selected.document.pageCount}
+                          onSaved={() => setRevision(value => value + 1)} />}
                       {selected.document?.status === 'failed' && (
                         <p className="knowledge-parse-error">
                           解析失败：{selected.document.errorMessage}
@@ -837,7 +842,7 @@ export function KnowledgeExplorer({
       >
         <summary>本地正文搜索与引用来源</summary>
         {searchOpen && (
-          <KnowledgeSearch api={api} folders={folders} revision={revision} />
+          <KnowledgeSearch courses={courses} api={api} folders={folders} revision={revision} />
         )}
       </details>
     </section>

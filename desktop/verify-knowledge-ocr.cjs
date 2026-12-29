@@ -14,8 +14,30 @@ function scannedPdf(mixed) {
   context.fillStyle = 'white';
   context.fillRect(0, 0, 1000, 220);
   context.fillStyle = 'black';
-  context.font = 'bold 100px sans-serif';
-  context.fillText('2027 2027', 80, 140);
+  // Synthetic outlines keep the scanned page independent of host font fallback.
+  context.lineWidth = 12;
+  context.lineJoin = 'round';
+  context.lineCap = 'square';
+  for (const [i, digit] of [...'2027 2027'].entries()) {
+    if (digit === ' ') continue;
+    context.save();
+    context.translate(130 + i * 80, 60);
+    context.beginPath();
+    if (digit === '2') {
+      context.moveTo(4, 21);
+      context.bezierCurveTo(6, -6, 53, -7, 53, 21);
+      context.bezierCurveTo(53, 41, 28, 57, 4, 83);
+      context.lineTo(54, 83);
+    } else if (digit === '0') {
+      context.ellipse(29, 43, 25, 41, 0, 0, Math.PI * 2);
+    } else {
+      context.moveTo(4, 3);
+      context.lineTo(55, 3);
+      context.lineTo(18, 84);
+    }
+    context.stroke();
+    context.restore();
+  }
   const pixels = context.getImageData(0, 0, 1000, 220).data;
   const compressed = deflateSync(Buffer.from(pixels.filter((_, index) => index % 4 !== 3)));
   const stream = (header, data) => Buffer.concat([
